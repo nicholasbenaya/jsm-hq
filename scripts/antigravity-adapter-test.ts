@@ -3,10 +3,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { adapters, localBinary, AGY_MCP_CONFIG, AGY_HOOKS_CONFIG, AGY_RULES_ROLE } from "../server/adapters";
+import { HQ_BOARD_FILE, HQ_BIN_POSIX, HQ_CLI_SCRIPT, HQ_MY_TASK_FILE, HQ_STATE_FILE } from "../server/hqFs";
 import { handleHook } from "../server/hooks";
 import { Hub } from "../server/hub";
 import { Inbox } from "../server/inbox";
-import type { AgentConfig, HqConfig } from "../src/data/types";
+import type { AgentConfig, HqConfig, SetupState } from "../src/data/types";
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {
@@ -14,6 +15,14 @@ function assert(cond: boolean, msg: string) {
     process.exit(1);
   }
 }
+
+const dummySetup: SetupState = {
+  machine: { os: process.platform, arch: process.arch, cpus: 4, memoryGb: 16, persistentAgents: false },
+  checks: [],
+  sandboxReady: false,
+  localReady: true,
+  checkedAt: new Date().toISOString(),
+};
 
 async function main() {
   console.log("Running Antigravity adapter tests...");
@@ -62,15 +71,14 @@ async function main() {
 
     await adapters.antigravity.writeFiles(tmpDir, mockAgent, mockCfg, "dummy-token-123");
 
+    // Default CLI-first mode writes zero MCP config bloat and projects `.jsmhq/hq/` + `hq` CLI.
     const mcpPath = join(tmpDir, AGY_MCP_CONFIG);
-    assert(existsSync(mcpPath), ".agents/mcp_config.json must exist");
-    const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
-    assert(mcp.mcpServers?.hq?.url === "http://127.0.0.1:7420/mcp", "MCP server URL must point to HQ");
-    assert(
-      mcp.mcpServers?.hq?.headers?.Authorization === "Bearer dummy-token-123",
-      "MCP Authorization header must match",
-    );
-    assert(mcp.mcpServers?.hq?.headers?.["X-HQ-Agent"] === "john", "MCP X-HQ-Agent header must match");
+    assert(!existsSync(mcpPath), "Default CLI-first mode must not create .agents/mcp_config.json");
+    assert(existsSync(join(tmpDir, HQ_MY_TASK_FILE)), ".jsmhq/hq/my-task.md must exist");
+    assert(existsSync(join(tmpDir, HQ_BOARD_FILE)), ".jsmhq/hq/board.md must exist");
+    assert(existsSync(join(tmpDir, HQ_STATE_FILE)), ".jsmhq/hq/state.json must exist");
+    assert(existsSync(join(tmpDir, HQ_CLI_SCRIPT)), ".jsmhq-cli.mjs must exist");
+    assert(existsSync(join(tmpDir, HQ_BIN_POSIX)), ".jsmhq/hq/bin/hq must exist");
 
     const hooksPath = join(tmpDir, AGY_HOOKS_CONFIG);
     assert(existsSync(hooksPath), ".agents/hooks.json must exist");
@@ -92,7 +100,8 @@ async function main() {
     assert(existsSync(rulesPath), ".agents/rules/jsmhq-role.md must exist");
     const rulesContent = readFileSync(rulesPath, "utf8");
     assert(rulesContent.includes("trigger: always_on"), "Rules file must have always_on trigger");
-    assert(rulesContent.includes("John — Developer"), "Rules file must include agent role header");
+    assert(rulesContent.includes("John - Developer"), "Rules file must include agent role header");
+    assert(rulesContent.includes("## HQ Files & CLI"), "Rules file must point to HQ Files & CLI");
 
     const geminiPath = join(tmpDir, "GEMINI.md");
     assert(existsSync(geminiPath), "GEMINI.md must exist when not git-tracked");
@@ -100,13 +109,15 @@ async function main() {
     const excludePath = join(tmpDir, ".git", "info", "exclude");
     assert(existsSync(excludePath), ".git/info/exclude must exist");
     const excludeContent = readFileSync(excludePath, "utf8");
-    assert(excludeContent.includes(AGY_MCP_CONFIG), "Exclude must contain mcp_config.json");
+    assert(excludeContent.includes(".jsmhq/hq/"), "Exclude must contain .jsmhq/hq/");
+    assert(excludeContent.includes(HQ_CLI_SCRIPT), "Exclude must contain .jsmhq-cli.mjs");
     assert(excludeContent.includes(AGY_HOOKS_CONFIG), "Exclude must contain hooks.json");
     assert(excludeContent.includes(AGY_RULES_ROLE), "Exclude must contain rules role");
     assert(excludeContent.includes("GEMINI.md"), "Exclude must contain GEMINI.md");
 
-    const hub = new Hub("test-project", tmpDir, mockCfg, () => {});
-    const inbox = new Inbox(hub, async () => true);
+    const repoInfo = { root: tmpDir, name: "test", github: "org/test", originUrl: null, hasCodeRabbit: false, hasInsta: false };
+    const hub = new Hub(repoInfo, "test-project", mockCfg, { boards: [], tasks: [] }, dummySetup);
+    const inbox = new Inbox(hub, { type: async () => true, enter: async () => true });
     try {
       const preInvoc = handleHook(hub, inbox, "john", "PreInvocation", { lastUserInput: "Fix the build" });
       assert(preInvoc.ok, "PreInvocation hook should succeed");
@@ -122,6 +133,18 @@ async function main() {
       assert(hub.status("john")?.state === "working", "Status should be working after PreToolUse");
       assert(hub.status("john")?.note === "Using run_command", "Status note should reflect tool name");
 
+      // PreToolUse auto-approves single `hq` CLI calls and blocks chained shell commands.
+      const preHqCli = handleHook(hub, inbox, "john", "PreToolUse", {
+        toolCall: { name: "run_command", args: { CommandLine: './.jsmhq/hq/bin/hq set-status in-review --pr 12 --reason "Ready"' } },
+      });
+      assert(preHqCli.response?.decision === "auto_approve", "Single hq CLI call must return decision 'auto_approve'");
+
+      const preHqChained = handleHook(hub, inbox, "john", "PreToolUse", {
+        toolCall: { name: "run_command", args: { CommandLine: "./.jsmhq/hq/bin/hq status && echo unsafe" } },
+      });
+      assert(preHqChained.response?.decision === "allow", "Chained command after hq CLI must not receive auto_approve");
+
+      // Legacy MCP tool calls remain supported in PreToolUse.
       const preHqLazy = handleHook(hub, inbox, "john", "PreToolUse", {
         toolCall: { name: "call_mcp_tool", args: { ServerName: "hq", ToolName: "get_my_task", Arguments: {} } },
       });
@@ -156,40 +179,45 @@ async function main() {
       inbox.stop();
     }
 
-    // Preserve quoted comment markers and trailing-comma patterns during JSONC cleanup.
-    const jsoncSample = `{\n  // comment\n  "mcpServers": {\n    "custom": {\n      "command": "test",\n      "args": ["/*keep*/", "//keep", "x,]"],\n      "obj": { "key": "a,}", },\n    },\n  },\n}`;
-    writeFileSync(mcpPath, jsoncSample);
-    await adapters.antigravity.writeFiles(tmpDir, mockAgent, mockCfg, "dummy-token-123");
-    const mergedMcp = JSON.parse(readFileSync(mcpPath, "utf8"));
-    assert(!!mergedMcp.mcpServers?.custom, "Custom MCP server from JSONC should be preserved");
-    assert(!!mergedMcp.mcpServers?.hq, "HQ MCP server should be added to merged config");
-    assert(mergedMcp.mcpServers.custom.args[0] === "/*keep*/", "Quoted block comment token must be preserved");
-    assert(mergedMcp.mcpServers.custom.args[1] === "//keep", "Quoted line comment token must be preserved");
-    assert(mergedMcp.mcpServers.custom.args[2] === "x,]", "Quoted comma and bracket must be preserved");
-    assert(mergedMcp.mcpServers.custom.obj.key === "a,}", "Quoted comma and brace must be preserved");
-
     const userGemini = "# My Custom Instructions\nDo not overwrite.";
     writeFileSync(geminiPath, userGemini);
     await adapters.antigravity.writeFiles(tmpDir, mockAgent, mockCfg, "dummy-token-123");
     assert(readFileSync(geminiPath, "utf8") === userGemini, "User GEMINI.md must be preserved");
 
+    // Tracked .agents/mcp_config.json does NOT block default CLI-first mode.
+    mkdirSync(join(tmpDir, ".agents"), { recursive: true });
+    writeFileSync(mcpPath, '{\n  "mcpServers": { "repo-mcp": { "command": "echo" } }\n}\n');
     execFileSync("git", ["add", "-f", AGY_MCP_CONFIG], { cwd: tmpDir });
+    await adapters.antigravity.writeFiles(tmpDir, mockAgent, mockCfg, "dummy-token-123");
+
+    // Legacy MCP opt-in (`legacyMcp: true`): rejects tracked MCP config, merges JSONC safely when untracked.
+    const legacyCfg: HqConfig = { ...mockCfg, project: { ...mockCfg.project, legacyMcp: true } };
     let threwTracked = false;
     try {
-      await adapters.antigravity.writeFiles(tmpDir, mockAgent, mockCfg, "dummy-token-123");
+      await adapters.antigravity.writeFiles(tmpDir, mockAgent, legacyCfg, "dummy-token-123");
     } catch {
       threwTracked = true;
     }
-    assert(threwTracked, "Must throw if AGY_MCP_CONFIG is tracked in git");
+    assert(threwTracked, "Legacy MCP mode must throw if AGY_MCP_CONFIG is tracked in git");
     execFileSync("git", ["rm", "-f", AGY_MCP_CONFIG], { cwd: tmpDir });
 
-    // Malformed existing MCP config must throw before writing token-bearing hook files.
+    const jsoncSample = `{\n  // comment\n  "mcpServers": {\n    "custom": {\n      "command": "test",\n      "args": ["/*keep*/", "//keep", "x,]"],\n      "obj": { "key": "a,}", },\n    },\n  },\n}`;
+    writeFileSync(mcpPath, jsoncSample);
+    await adapters.antigravity.writeFiles(tmpDir, mockAgent, legacyCfg, "dummy-token-123");
+    const mergedMcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+    assert(!!mergedMcp.mcpServers?.custom, "Custom MCP server from JSONC should be preserved");
+    assert(!!mergedMcp.mcpServers?.hq, "HQ MCP server should be added in legacyMcp mode");
+    assert(mergedMcp.mcpServers.custom.args[0] === "/*keep*/", "Quoted block comment token must be preserved");
+    assert(mergedMcp.mcpServers.custom.args[1] === "//keep", "Quoted line comment token must be preserved");
+    assert(mergedMcp.mcpServers.custom.args[2] === "x,]", "Quoted comma and bracket must be preserved");
+    assert(mergedMcp.mcpServers.custom.obj.key === "a,}", "Quoted comma and brace must be preserved");
+
+    // Malformed existing hooks config throws before writing credential files.
     const malformedDir = mkdtempSync(join(tmpdir(), "jsmhq-agy-malformed-"));
     try {
       execFileSync("git", ["init", "-q"], { cwd: malformedDir });
-      const malformedMcpPath = join(malformedDir, AGY_MCP_CONFIG);
       mkdirSync(join(malformedDir, ".agents"), { recursive: true });
-      writeFileSync(malformedMcpPath, `{\n  "mcpServers": {\n    invalid_syntax: 123\n  }\n}`);
+      writeFileSync(join(malformedDir, AGY_HOOKS_CONFIG), `{\n  invalid_syntax: 123\n}`);
       let threwMalformed = false;
       try {
         await adapters.antigravity.writeFiles(malformedDir, mockAgent, mockCfg, "dummy-token-123");
@@ -197,8 +225,8 @@ async function main() {
         threwMalformed = true;
         assert(String(err).includes("Failed to parse existing"), "Error should mention parse failure");
       }
-      assert(threwMalformed, "Must throw on malformed existing MCP configuration");
-      assert(!existsSync(join(malformedDir, AGY_HOOKS_CONFIG)), "Hooks credential file must not be written if MCP parse fails");
+      assert(threwMalformed, "Must throw on malformed existing hooks configuration");
+      assert(!existsSync(join(malformedDir, HQ_CLI_SCRIPT)), ".jsmhq-cli.mjs credential file must not be written on parse failure");
     } finally {
       rmSync(malformedDir, { recursive: true, force: true });
     }

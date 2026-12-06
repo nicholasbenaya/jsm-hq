@@ -30,6 +30,10 @@ jobs:
         run: npx tsx scripts/workspace-test.ts
       - name: Stack detection (package.json)
         run: npx tsx scripts/stack-detect-test.ts
+      - name: Antigravity adapter
+        run: npx tsx scripts/antigravity-adapter-test.ts
+      - name: Filesystem projection and hq CLI
+        run: npx tsx scripts/hq-filesystem-cli-test.ts
       - name: Pack
         shell: bash
         run: mkdir -p pack && npm pack --ignore-scripts --pack-destination pack

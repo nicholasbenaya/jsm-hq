@@ -3,6 +3,7 @@
 
 import type { OfficeEvent } from "../src/data/source";
 import type { ActivityType, AgentConfig, AgentStatus, HqConfig, OfficeSnapshot, SessionInfo, SetupState } from "../src/data/types";
+import { syncAllWorkspaces } from "./hqFs";
 import { writePlanExport } from "./planExport";
 import { saveConfig, savePlan, type PlanFile } from "./store";
 import type { RepoInfo } from "./repo";
@@ -44,6 +45,17 @@ export class Hub {
   }
 
   emit(e: OfficeEvent) {
+    if (
+      e.type === "board.updated" ||
+      e.type === "task.updated" ||
+      e.type === "task.removed" ||
+      e.type === "agent.updated" ||
+      e.type === "agent.removed" ||
+      e.type === "config.updated" ||
+      e.type === "snapshot"
+    ) {
+      syncAllWorkspaces(this);
+    }
     for (const fn of this.listeners) fn(e);
   }
 

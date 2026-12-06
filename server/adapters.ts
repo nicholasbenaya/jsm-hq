@@ -4,7 +4,8 @@
 
 import { agentRead, agentWrite } from "./lib/agentFs";
 import type { AgentCli, AgentConfig, HqConfig } from "../src/data/types";
-import { adoptRoleFile, excludeFromGit, HOOK_SCRIPT, type RoleExtras, hookCommand, hookScriptFor, hqUrl, isHqRole, MCP_CONFIG, ROLE_FILE, roleMd, writeClaudeFiles, writeHookScript } from "./agentFiles";
+import { adoptRoleFile, excludeFromGit, HOOK_SCRIPT, type RoleExtras, hookCommand, hookScriptFor, hqUrl, isHqRole, legacyMcpEnabled, MCP_CONFIG, ROLE_FILE, roleMd, writeClaudeFiles, writeHookScript } from "./agentFiles";
+import { HQ_FS_EXCLUDES, writeHqWorkspaceFiles } from "./hqFs";
 import { run } from "./lib/exec";
 
 export interface Launch {
@@ -29,9 +30,8 @@ const claude: CliAdapter = {
     // "Opus" / "Sonnet" / "Haiku" → Claude Code's aliases; anything else is passed as a full model id.
     const m = agent.model.trim();
     const model = !m || /^default$/i.test(m) ? null : /^(opus|sonnet|haiku)$/i.test(m) ? m.toLowerCase() : m;
-    // Relative to the agent's folder, where it starts. An absolute path would be the host's, and on
-    // Windows the folder has a different path inside the sandbox (C:\x on the host, /c/x in the sandbox).
-    return { sbxAgent: "claude", args: ["--mcp-config", MCP_CONFIG, ...(model ? ["--model", model] : [])] };
+    const mcpArgs = legacyMcpEnabled() ? ["--mcp-config", MCP_CONFIG] : [];
+    return { sbxAgent: "claude", args: [...mcpArgs, ...(model ? ["--model", model] : [])] };
   },
 };
 
@@ -52,11 +52,15 @@ export function codexConfig(agent: AgentConfig, cfg: HqConfig, token: string, di
     "",
     "[features]",
     "hooks = true",
-    "",
-    "[mcp_servers.hq]",
-    `url = ${t(`${url}/mcp`)}`,
-    `http_headers = { Authorization = ${t(`Bearer ${token}`)}, "X-HQ-Agent" = ${t(agent.id)} }`,
   ];
+  if (legacyMcpEnabled(cfg)) {
+    lines.push(
+      "",
+      "[mcp_servers.hq]",
+      `url = ${t(`${url}/mcp`)}`,
+      `http_headers = { Authorization = ${t(`Bearer ${token}`)}, "X-HQ-Agent" = ${t(agent.id)} }`,
+    );
+  }
   for (const event of CODEX_EVENTS)
     lines.push("", `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"', `command = ${t(hookCommand(url, token, agent.id, event, script))}`);
   return lines.join("\n") + "\n";
@@ -64,14 +68,13 @@ export function codexConfig(agent: AgentConfig, cfg: HqConfig, token: string, di
 
 const codex: CliAdapter = {
   async writeFiles(dir, agent, cfg, token, extras = {}) {
-    // A repo that commits its own Codex config can't take HQ's without changing a tracked file.
     const tracked = await run("git", ["ls-files", "--error-unmatch", CODEX_CONFIG], { cwd: dir });
-    if (tracked.ok) throw new Error(`This repo commits ${CODEX_CONFIG}, so HQ can't add its Codex settings without changing a tracked file. Use Claude Code for this agent, or remove that file from the repo.`);
-    // The role goes in the config (developer_instructions); the folder's own ROLE.md is included, never overwritten.
+    if (tracked.ok) throw new Error(`This repo commits ${CODEX_CONFIG}, so HQ can't add its Codex lifecycle hooks without changing a tracked file. Use Claude Code or Antigravity for this agent, or remove that file from the repo.`);
     const ownRole = await adoptRoleFile(dir);
+    excludeFromGit(dir, [CODEX_CONFIG, HOOK_SCRIPT, ...HQ_FS_EXCLUDES]);
     agentWrite(dir, CODEX_CONFIG, codexConfig(agent, cfg, token, dir, { ...extras, ownRole }), { mode: 0o600 });
+    writeHqWorkspaceFiles(dir, agent, cfg, token, extras.state);
     if (hookScriptFor(agent, dir)) writeHookScript(dir);
-    excludeFromGit(dir, [CODEX_CONFIG, HOOK_SCRIPT]);
   },
   launch(agent) {
     const model = agent.model.trim() && !/^default$/i.test(agent.model.trim()) ? agent.model.trim() : null;
@@ -209,16 +212,18 @@ export function parseJsonc<T = unknown>(text: string): T {
 
 const antigravity: CliAdapter = {
   async writeFiles(dir, agent, cfg, token, extras = {}) {
-    // A repo that commits its own Antigravity config can't take HQ's without changing tracked files or exposing credentials.
-    const trackedMcp = await run("git", ["ls-files", "--error-unmatch", AGY_MCP_CONFIG], { cwd: dir });
-    if (trackedMcp.ok)
-      throw new Error(`This repo commits ${AGY_MCP_CONFIG}, so HQ can't add its MCP configuration without committing credentials to a tracked file. Untrack that file to use Antigravity.`);
+    const useLegacyMcp = legacyMcpEnabled(cfg);
+    if (useLegacyMcp) {
+      const trackedMcp = await run("git", ["ls-files", "--error-unmatch", AGY_MCP_CONFIG], { cwd: dir });
+      if (trackedMcp.ok)
+        throw new Error(`This repo commits ${AGY_MCP_CONFIG}, so HQ can't add its MCP configuration without committing credentials to a tracked file. Untrack that file to use legacy MCP.`);
+    }
 
     const trackedHooks = await run("git", ["ls-files", "--error-unmatch", AGY_HOOKS_CONFIG], { cwd: dir });
     if (trackedHooks.ok)
       throw new Error(`This repo commits ${AGY_HOOKS_CONFIG}, so HQ can't add its lifecycle hooks without changing a tracked file. Untrack that file to use Antigravity.`);
 
-    // Validate and parse both existing configurations before writing any credential files.
+    // Validate existing JSONC configs in memory before writing any credential files.
     let existingHooks: Record<string, unknown> = {};
     const hooksText = agentRead(dir, AGY_HOOKS_CONFIG);
     if (hooksText) {
@@ -230,48 +235,50 @@ const antigravity: CliAdapter = {
     }
 
     let existingMcp: { mcpServers?: Record<string, unknown> } = {};
-    const mcpText = agentRead(dir, AGY_MCP_CONFIG);
-    if (mcpText) {
-      try {
-        existingMcp = parseJsonc<{ mcpServers?: Record<string, unknown> }>(mcpText);
-      } catch (err) {
-        throw new Error(`Failed to parse existing ${AGY_MCP_CONFIG}: ${err instanceof Error ? err.message : String(err)}. Fix syntax or remove the file so HQ can manage it safely.`);
+    if (useLegacyMcp) {
+      const mcpText = agentRead(dir, AGY_MCP_CONFIG);
+      if (mcpText) {
+        try {
+          existingMcp = parseJsonc<{ mcpServers?: Record<string, unknown> }>(mcpText);
+        } catch (err) {
+          throw new Error(`Failed to parse existing ${AGY_MCP_CONFIG}: ${err instanceof Error ? err.message : String(err)}. Fix syntax or remove the file so HQ can manage it safely.`);
+        }
       }
     }
 
     const ownRole = await adoptRoleFile(dir);
     const roleContent = roleMd(agent, cfg, { ...extras, ownRole });
 
-    // If GEMINI.md is absent or verified as HQ-owned, write it for instant discovery; do not overwrite an existing user-authored GEMINI.md
+    // Preserve user-authored GEMINI.md; write only when untracked and either absent or HQ-owned.
     const existingGemini = agentRead(dir, "GEMINI.md");
     const trackedGemini = await run("git", ["ls-files", "--error-unmatch", "GEMINI.md"], { cwd: dir });
     const shouldWriteGemini = !trackedGemini.ok && (existingGemini === null || isHqRole(existingGemini));
 
-    // Exclude credential-bearing files before writing them to disk so a failed write never leaves credentials exposed.
     excludeFromGit(dir, [
       ROLE_FILE,
       AGY_RULES_ROLE,
       AGY_HOOKS_CONFIG,
-      AGY_MCP_CONFIG,
+      ...HQ_FS_EXCLUDES,
+      ...(useLegacyMcp ? [AGY_MCP_CONFIG] : []),
       ...(shouldWriteGemini ? ["GEMINI.md"] : []),
       HOOK_SCRIPT,
     ]);
 
     agentWrite(dir, ROLE_FILE, roleContent);
-
-    // Workspace rules: .agents/rules/jsmhq-role.md (always active)
     agentWrite(dir, AGY_RULES_ROLE, `---\ntrigger: always_on\n---\n${roleContent}`);
-
     if (shouldWriteGemini) {
       agentWrite(dir, "GEMINI.md", roleContent);
     }
 
     const hqHooks = agyHooksConfig(agent, cfg, token, dir);
     agentWrite(dir, AGY_HOOKS_CONFIG, JSON.stringify({ ...existingHooks, ...hqHooks }, null, 2) + "\n");
+    writeHqWorkspaceFiles(dir, agent, cfg, token, extras.state);
 
-    const hqMcp = agyMcpConfig(agent, cfg, token);
-    const mcpServers = { ...(existingMcp.mcpServers ?? {}), ...((hqMcp as { mcpServers: Record<string, unknown> }).mcpServers) };
-    agentWrite(dir, AGY_MCP_CONFIG, JSON.stringify({ ...existingMcp, mcpServers }, null, 2) + "\n");
+    if (useLegacyMcp) {
+      const hqMcp = agyMcpConfig(agent, cfg, token);
+      const mcpServers = { ...(existingMcp.mcpServers ?? {}), ...((hqMcp as { mcpServers: Record<string, unknown> }).mcpServers) };
+      agentWrite(dir, AGY_MCP_CONFIG, JSON.stringify({ ...existingMcp, mcpServers }, null, 2) + "\n");
+    }
 
     if (hookScriptFor(agent, dir)) writeHookScript(dir);
   },
