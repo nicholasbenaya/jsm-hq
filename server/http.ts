@@ -13,7 +13,7 @@ import type { OfficeEvent } from "../src/data/source";
 import { handleHook } from "./hooks";
 import type { Hub } from "./hub";
 import type { Inbox } from "./inbox";
-import { handleMcp } from "./mcp";
+import { executeHqAction, handleMcp, LeadOnlyError } from "./mcp";
 import type { Planner } from "./planner";
 import { log } from "./lib/log";
 
@@ -79,7 +79,32 @@ export function startHttp(o: Options) {
       }
     }
 
-    // Team MCP: agent token + the agent's id (written into its MCP config by HQ).
+    // Zero-schema `hq` CLI RPC: agent token + X-HQ-Agent header.
+    if (req.method === "POST" && url.pathname === "/api/hq") {
+      const auth = req.headers.authorization ?? "";
+      const agentId = String(req.headers["x-hq-agent"] ?? "");
+      if (!safeEqual(auth, `Bearer ${o.agentToken}`) || !o.hub.cfg(agentId)) return send(res, 401, JSON.stringify({ ok: false, error: "unauthorized" }), "application/json");
+      let payload: { action?: unknown; params?: unknown };
+      try {
+        const raw = await readBody(req);
+        payload = (raw ? JSON.parse(raw) : {}) as { action?: unknown; params?: unknown };
+      } catch {
+        return send(res, 400, JSON.stringify({ ok: false, error: "invalid JSON body" }), "application/json");
+      }
+      if (typeof payload.action !== "string" || !payload.action) {
+        return send(res, 400, JSON.stringify({ ok: false, error: "missing action" }), "application/json");
+      }
+      try {
+        const result = executeHqAction(o.hub, o.planner, agentId, payload.action, payload.params);
+        return send(res, 200, JSON.stringify({ ok: true, result }), "application/json");
+      } catch (err) {
+        const code = err instanceof LeadOnlyError ? 403 : 400;
+        const error = err instanceof Error ? err.message : String(err);
+        return send(res, code, JSON.stringify({ ok: false, error }), "application/json");
+      }
+    }
+
+    // Legacy Team MCP: agent token + the agent's id (opt-in backwards compatibility).
     if (url.pathname === "/mcp") {
       const auth = req.headers.authorization ?? "";
       const agentId = String(req.headers["x-hq-agent"] ?? "");

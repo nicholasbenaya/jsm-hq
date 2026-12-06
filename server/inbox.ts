@@ -137,6 +137,6 @@ export class Inbox {
     );
     const fromAgent = items.some((i) => i.kind === "message" && i.fromId !== "you");
     // Claude Code submits on newline, so everything goes on one line.
-    return (lines.join("  ·  ") + (fromAgent ? "  (Reply with the hq send_message tool only if a reply is needed.)" : "")).replace(/\s*\n\s*/g, " ");
+    return (lines.join("  ·  ") + (fromAgent ? '  (Reply with `./.jsmhq/hq/bin/hq msg <agent> "<text>"` only if a reply is needed.)' : "")).replace(/\s*\n\s*/g, " ");
   }
 }

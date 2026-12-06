@@ -7,23 +7,30 @@ import { run } from "./lib/exec";
 import { join } from "node:path";
 import { stackRoleMd } from "../src/data/stack";
 import type { AgentConfig, HqConfig } from "../src/data/types";
+import { HQ_FS_EXCLUDES, writeHqWorkspaceFiles, type ProjectedState } from "./hqFs";
 
-/** Team MCP config, passed with `claude --mcp-config` (so the project's own .mcp.json is untouched). */
+/** Legacy Team MCP config, written only when `legacyMcp` or `HQ_LEGACY_MCP=1` is enabled. */
 export const MCP_CONFIG = ".claude/hq-mcp.json";
 /** Local mode on Windows: hooks run this with node (no sh or curl there). */
 export const HOOK_SCRIPT = ".jsmhq-hook.mjs";
 /** HQ's generated role file. Its own name, so a ROLE.md the project has is never overwritten. */
 export const ROLE_FILE = ".jsmhq-role.md";
-export const HQ_FILES = [ROLE_FILE, ".claude/settings.local.json", MCP_CONFIG, HOOK_SCRIPT];
+export const HQ_FILES = [ROLE_FILE, ".claude/settings.local.json", HOOK_SCRIPT];
 
-/** Extra context for the generated role: the folder's own ROLE.md, and whether app variables are set. */
+export const legacyMcpEnabled = (cfg?: HqConfig): boolean =>
+  process.env.HQ_LEGACY_MCP === "1" || Boolean(cfg?.project.legacyMcp);
+
+/** Extra context for the generated role and projected workspace state. */
 export interface RoleExtras {
   ownRole?: string | null;
   hasEnvFile?: boolean;
+  state?: ProjectedState;
 }
 
-/** HQ ≤ 0.3 wrote its role to ROLE.md; recognise that so it can be cleaned up. */
-export const isHqRole = (text: string) => text.includes("## Team MCP (server `hq`)") && text.includes("You are managed by JSM HQ.");
+/** Recognises HQ-generated role files across both legacy MCP and CLI-first formats. */
+export const isHqRole = (text: string) =>
+  text.includes("You are managed by JSM HQ.") &&
+  (text.includes("## Team MCP (server `hq`)") || text.includes("## HQ Files & CLI"));
 
 /**
  * The folder's own ROLE.md, if it has one (it's included in the generated role). A ROLE.md that an
@@ -103,12 +110,13 @@ export function hqUrl(agent: AgentConfig, port: number): string {
 }
 
 export function roleMd(agent: AgentConfig, cfg: HqConfig, extras: RoleExtras = {}): string {
-  const team = cfg.team.map((a) => `- ${a.name} — ${a.role}${a.isLead ? " (lead)" : ""}${a.id === agent.id ? " ← you" : ""}`).join("\n");
+  const team = cfg.team.map((a) => `- ${a.name} (${a.role}${a.isLead ? ", lead" : ""})${a.id === agent.id ? " <- you" : ""}`).join("\n");
   const rules = agent.isLead
     ? [
         "You plan the work and assign it to the team. You never write app code.",
-        "Keep tasks small: one task = one branch = one PR. Give each task the files it may edit and a clear done-when.",
-        "Assign only to agents that are running and free (check list_workers).",
+        "Plan vertical, independent tasks that one generalist engineer can ship end-to-end: one task = one branch = one PR. Avoid splitting a single feature across persona handoffs (such as separate frontend, backend, and test tasks that wait on each other or play telephone).",
+        "Keep file boundaries disjoint across parallel tasks so teammates never conflict. Give each task the files it may edit and a clear done-when.",
+        "Assign only to agents that are running and free (check `.jsmhq/hq/board.md` or `./.jsmhq/hq/bin/hq workers`).",
         cfg.workflow.merge.by === "lead"
           ? "You merge PRs once they pass review (`gh pr merge <number> --squash --delete-branch`), one at a time, in an order that avoids conflicts. HQ tells you when each one passes."
           : "The user merges PRs; never merge one yourself. Decide the order they should land in, and tell the user if one blocks another.",
@@ -116,25 +124,21 @@ export function roleMd(agent: AgentConfig, cfg: HqConfig, extras: RoleExtras = {
       ]
     : [
         "Work only on the task you were given. One task = one branch = one PR.",
-        "When HQ tells you to start a task, call get_my_task first, then `git pull origin main` and create a branch.",
-        "Edit only the files the task lists. Need another file? Ask the lead with send_message.",
-        "Title PRs `[TASK-ID] Short title` and open them with `gh pr create`, then call set_my_status in-review with the PR number.",
-        "set_my_status tells the lead automatically. Don't also send_message the same news.",
-        "If you are blocked or need a decision, call set_my_status blocked with the reason.",
+        "When HQ tells you to start a task, read `.jsmhq/hq/my-task.md` and run `./.jsmhq/hq/bin/hq my-task` (marks it in-progress), then `git pull origin main` and create a branch.",
+        'Edit only the files the task lists. Need another file? Ask the lead with `./.jsmhq/hq/bin/hq msg lead "..."`.',
+        "Title PRs `[TASK-ID] Short title` and open them with `gh pr create`, then run `./.jsmhq/hq/bin/hq set-status in-review --pr <number>`.",
+        "`set-status` notifies the lead automatically; do not send a duplicate message.",
+        'If you are blocked or need a decision, run `./.jsmhq/hq/bin/hq set-status blocked --reason "<why>"`.',
       ];
   rules.push(
-    "When you need the user to do something outside your sandbox (create an account, database or API key, change a setting in a dashboard, put a value in your env file), call ask_user with a short title and clear steps, then keep working on what you can. Never put secret values in it; name the variable instead. Variables reach you through HQ: ask the user to add NAME to your App variables in HQ (Settings → Sandbox → App variables) and restart you; there is no env file inside your sandbox to edit.",
+    'When you need the user to do something outside your workspace (create an account, database or API key, change a setting in a dashboard, or add an app variable), run `./.jsmhq/hq/bin/hq ask "<title>" --steps "<exact steps>"`, then keep working on what you can. Never include secret values; name the variable instead. Variables reach you through HQ: ask the user to add NAME to your App variables in HQ (Settings -> Sandbox -> App variables) and restart you; there is no env file inside your sandbox to edit.',
   );
-  // Sandboxes block most sites; the agent asks instead of working around it.
   if (agent.mode === "sandbox")
     rules.push(
-      "Your sandbox blocks most websites and APIs. If a request you need is blocked (a docs page or an API: usually a 403 saying 'Approval required for <host>'), call request_access with the domain and why, then continue with other work until HQ tells you it was answered. Never work around the block.",
+      'Your sandbox blocks most websites and APIs. If a request you need is blocked (a docs page or an API: usually a 403 saying "Approval required for <host>"), run `./.jsmhq/hq/bin/hq access <domain> --why "<reason>"`, then continue with other work until HQ tells you it was answered. Never work around the block.',
     );
-  const tools = agent.isLead
-    ? "list_workers, get_status, list_tasks, create_board, create_task, update_task, assign_task, send_message, ask_user, request_access"
-    : "get_my_task, set_my_status, list_workers, get_status, list_tasks, send_message, ask_user, request_access";
   return [
-    `# ${agent.name} — ${agent.role}`,
+    `# ${agent.name} - ${agent.role}`,
     "",
     agent.roleMd.trim(),
     "",
@@ -153,10 +157,12 @@ export function roleMd(agent: AgentConfig, cfg: HqConfig, extras: RoleExtras = {
         ]
       : []),
     ...(extras.ownRole?.trim() ? ["## From ROLE.md in this folder", extras.ownRole.trim(), ""] : []),
-    "## Team MCP (server `hq`)",
-    `Your tools: ${tools}.`,
+    "## HQ Files & CLI",
+    "- `.jsmhq/hq/my-task.md`: your current assigned task spec, allowed files, dependencies, and PR title rules.",
+    "- `.jsmhq/hq/board.md` and `.jsmhq/hq/state.json`: live boards, tasks, and worker statuses (read directly with file tools, `grep`, or `jq`).",
+    "- `./.jsmhq/hq/bin/hq --help`: zero-schema CLI for status updates, task management, and messaging teammates (pass `--json` when structured output is needed).",
     "Messages that start with `[HQ]` come from JSM HQ: assignments from the lead, or messages from teammates. Act on them.",
-    "Teammates work in their own sandboxes and cannot see your files or terminal. Talk to them only with send_message.",
+    'Teammates work in isolated workspaces and cannot see your files or terminal. Talk to them only with `./.jsmhq/hq/bin/hq msg <agent> "<message>"`.',
     "",
     `Project: ${cfg.project.name} (${cfg.project.repo}). You are managed by JSM HQ.`,
     "",
@@ -177,7 +183,7 @@ export function hookCommand(url: string, token: string, agentId: string, event: 
  * Hooks report state to HQ. SessionStart also prints ROLE.md, which Claude Code
  * adds to the session's context. Existing user hooks are kept.
  */
-export function writeSettings(dir: string, agent: AgentConfig, port: number, token: string) {
+export function writeSettings(dir: string, agent: AgentConfig, port: number, token: string, useLegacyMcp = false) {
   const script = hookScriptFor(agent, dir);
   const file = ".claude/settings.local.json";
   let settings: Settings = {};
@@ -200,12 +206,18 @@ export function writeSettings(dir: string, agent: AgentConfig, port: number, tok
       ours.unshift({ type: "command", command: script ? `node "${script}" --print-role ${MARK_ARG}` : `cat "$CLAUDE_PROJECT_DIR/${ROLE_FILE}" 2>/dev/null || true ${MARK}` });
     hooks[event] = [...kept, event === "PreToolUse" || event === "PostToolUse" ? { matcher: "*", hooks: ours } : { hooks: ours }];
   }
-  // Let the agent use the Team MCP without a permission prompt for every call.
-  const allow = new Set([...(settings.permissions?.allow ?? []), "mcp__hq"]);
+  const prevAllow = (settings.permissions?.allow ?? []).filter((p) => useLegacyMcp || p !== "mcp__hq");
+  const allow = new Set([
+    ...prevAllow,
+    "Bash(./.jsmhq/hq/bin/hq:*)",
+    "Bash(.jsmhq/hq/bin/hq:*)",
+    "Bash(node .jsmhq-cli.mjs:*)",
+    ...(useLegacyMcp ? ["mcp__hq"] : []),
+  ]);
   agentWrite(dir, file, JSON.stringify({ ...settings, hooks, permissions: { ...(settings.permissions ?? {}), allow: [...allow] } }, null, 2) + "\n");
 }
 
-/** Team MCP config: HQ's URL plus this agent's identity and token. */
+/** Legacy Team MCP config: HQ's URL plus this agent's identity and token. */
 export function writeMcpConfig(dir: string, agent: AgentConfig, port: number, token: string) {
   const config = {
     mcpServers: {
@@ -215,13 +227,20 @@ export function writeMcpConfig(dir: string, agent: AgentConfig, port: number, to
   agentWrite(dir, MCP_CONFIG, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 }
 
-/** Claude Code's files: the role (loaded by the SessionStart hook), hooks, and the Team MCP config. */
+/** Claude Code's files: the role (loaded by SessionStart), hooks, and the `.jsmhq/hq/` state + `hq` CLI. */
 export function writeClaudeFiles(dir: string, agent: AgentConfig, cfg: HqConfig, token: string, extras: RoleExtras = {}) {
+  const useLegacyMcp = legacyMcpEnabled(cfg);
+  excludeFromGit(dir, [...HQ_FILES, ...HQ_FS_EXCLUDES, ...(useLegacyMcp ? [MCP_CONFIG] : [])]);
   agentWrite(dir, ROLE_FILE, roleMd(agent, cfg, extras));
-  writeSettings(dir, agent, cfg.project.hqPort, token);
-  writeMcpConfig(dir, agent, cfg.project.hqPort, token);
+  writeSettings(dir, agent, cfg.project.hqPort, token, useLegacyMcp);
+  writeHqWorkspaceFiles(dir, agent, cfg, token, extras.state);
+  if (useLegacyMcp) {
+    writeMcpConfig(dir, agent, cfg.project.hqPort, token);
+  } else {
+    agentRemove(dir, MCP_CONFIG);
+    removeFromExclude(dir, [MCP_CONFIG]);
+  }
   if (hookScriptFor(agent, dir)) writeHookScript(dir);
-  excludeFromGit(dir, HQ_FILES);
 }
 
 /** Removes lines HQ added to .git/info/exclude. */

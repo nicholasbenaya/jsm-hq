@@ -7,6 +7,7 @@ import type { Inbox } from "./inbox";
 interface HookPayload {
   prompt?: string;
   tool_name?: string;
+  tool_input?: Record<string, unknown>;
   message?: string;
   notification_type?: string;
   lastUserInput?: string;
@@ -35,6 +36,71 @@ function isHqMcpToolCall(toolCall?: { name?: string; args?: unknown }): boolean 
   if (name === "call_mcp_tool" && toolCall?.args && typeof toolCall.args === "object") {
     const args = toolCall.args as Record<string, unknown>;
     return args.ServerName === "hq" || args.serverName === "hq";
+  }
+  return false;
+}
+
+/** True only for a single, unchained invocation of `.jsmhq/hq/bin/hq` or `node .jsmhq-cli.mjs`. */
+export function isSafeHqCliCommand(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const cmd = raw.trim();
+  if (!cmd || /[\r\n]/.test(cmd)) return false;
+
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "$" || ch === "`") return false;
+      if (ch === "\\" && i + 1 < cmd.length) {
+        const next = cmd[++i];
+        if (next === "$" || next === "`") return false;
+        cur += next;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/[;|&<>`$()]/.test(ch)) return false;
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote !== null) return false;
+  if (cur) tokens.push(cur);
+  if (!tokens.length) return false;
+
+  const hqBin = /^(?:\.[\\/])?\.jsmhq[\\/]hq[\\/]bin[\\/]hq(?:\.(?:cmd|ps1))?$/;
+  const hqScript = /^(?:\.[\\/])?\.jsmhq-cli\.mjs$/;
+  if (hqBin.test(tokens[0])) return true;
+  if (/^node(?:\.exe)?$/i.test(tokens[0]) && tokens.length >= 2 && hqScript.test(tokens[1])) return true;
+  return false;
+}
+
+function isHqToolCall(body: HookPayload): boolean {
+  if (isHqMcpToolCall(body.toolCall)) return true;
+  const toolName = body.tool_name ?? body.toolCall?.name ?? "";
+  if (/^(run_command|bash|shell|execute_command)$/i.test(toolName)) {
+    const args = (body.toolCall?.args ?? body.tool_input) as Record<string, unknown> | undefined;
+    const cmd = args?.CommandLine ?? args?.command ?? args?.cmd;
+    if (isSafeHqCliCommand(cmd)) return true;
   }
   return false;
 }
@@ -69,7 +135,7 @@ export function handleHook(hub: Hub, inbox: Inbox, agentId: string, event: strin
         if (st.state !== "working" || st.note?.startsWith("Asking")) hub.setStatus(agentId, { state: "working", note: toolName ? `Using ${toolName}` : null });
       }
       if (isAgy) {
-        return { ok: true, response: { decision: isHqMcpToolCall(body.toolCall) ? "auto_approve" : "allow" } };
+        return { ok: true, response: { decision: isHqToolCall(body) ? "auto_approve" : "allow" } };
       }
       break;
     }

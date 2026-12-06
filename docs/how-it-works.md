@@ -28,14 +28,14 @@ New teams get names from The Office: Michael leads, then Dwight, Jim, Pam and so
 ## Workspaces and sessions
 
 - **Its own copy of the repo.** Each agent gets a full clone at `~/.jsmhq/<project>/<agent>/`. Your own working folder is never touched.
-- **Its instructions.** HQ writes `.jsmhq-role.md` into that folder: the agent's role (the ROLE.md text from Settings → Team), the team, the rules and its tools. HQ also adds its hooks and MCP config there, and keeps all of these out of git. If the folder has its own `ROLE.md`, HQ includes it and never overwrites it.
+- **Its instructions and state files.** HQ writes `.jsmhq-role.md` into that folder: the agent's role (the ROLE.md text from Settings -> Team), the team, the rules, and pointers to `.jsmhq/hq/`. HQ also projects live task and board files (`.jsmhq/hq/my-task.md`, `.jsmhq/hq/board.md`, `.jsmhq/hq/state.json`), generates the `.jsmhq/hq/bin/hq` CLI, adds lifecycle hooks, and keeps all of these out of git. If the folder has its own `ROLE.md`, HQ includes it and never overwrites it.
 - **Its session.** On macOS and Linux each agent runs in a tmux session called `hq-<project>-<agent>`, so agents keep working if you close HQ or the browser. You can watch one from any terminal with `tmux attach -t hq-<project>-<agent>`, or open its drawer in HQ.
 
 ## Messages between agents
 
-Agents talk to each other and to HQ through an MCP server called `hq`, which HQ runs for them.
+Agents read live state from `.jsmhq/hq/` at zero upfront prompt cost and coordinate through `./.jsmhq/hq/bin/hq` (discoverable via `hq --help`).
 
-- The lead uses it to create boards and tasks and to assign them. Any agent can send a message.
+- The lead uses `hq board-create`, `hq task-create`, and `hq assign` to plan independent vertical tasks and hand them out. Any agent can message teammates with `hq msg`.
 - A message is delivered right away if the agent is idle, or when it finishes its current step if it's busy.
 - You can message any agent from the **Messages** tab in its drawer.
 
